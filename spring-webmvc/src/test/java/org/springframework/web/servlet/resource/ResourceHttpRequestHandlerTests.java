@@ -345,7 +345,11 @@ public class ResourceHttpRequestHandlerTests {
 		testInvalidPath("/../.." + secretPath, handler);
 		testInvalidPath("/%2E%2E/testsecret/secret.txt", handler);
 		testInvalidPath("/%2E%2E/testsecret/secret.txt", handler);
-		testInvalidPath("%2F%2F%2E%2E%2F%2F%2E%2E" + secretPath, handler);
+		testInvalidPath("..\\testsecret\\secret.txt", handler);
+
+		// Normalized to a path within the location (see encodedPathIsNormalizedBeforeResolving),
+		// so not rejected upfront, but the secret must still not be resolved
+		testInvalidPath("%2F%2F%2E%2E%2F%2F%2E%2E" + secretPath, this.handler);
 	}
 
 	private void testInvalidPath(String requestPath, ResourceHttpRequestHandler handler) throws Exception {
@@ -379,8 +383,96 @@ public class ResourceHttpRequestHandlerTests {
 		testInvalidPath("test//..//..//testsecret/secret.txt", handler);
 		testInvalidPath("..\\testsecret\\secret.txt", handler);
 		testInvalidPath("\\\\..\\\\.." + secretPath, handler);
-		testInvalidPath("%5C%5C%2E%2E%5C%5C%2E%2E" + secretPath, handler);
-		testInvalidPath("test%2F%2F%2E%2E%2F%2F%2E%2E%2F%2Ftestsecret/secret.txt", handler);
+
+		// Normalized to a path within the location (see encodedPathIsNormalizedBeforeResolving),
+		// so not rejected upfront, but the secret must still not be resolved
+		testInvalidPath("%5C%5C%2E%2E%5C%5C%2E%2E" + secretPath, this.handler);
+		testInvalidPath("test%2F%2F%2E%2E%2F%2F%2E%2E%2F%2Ftestsecret/secret.txt", this.handler);
+	}
+
+	@Test  // CVE-2024-38819
+	public void invalidEncodedPath() throws Exception {
+
+		// Use mock ResourceResolver: i.e. we're only testing upfront validations...
+
+		Resource resource = mock(Resource.class);
+		when(resource.getFilename()).thenThrow(new AssertionError("Resource should not be resolved"));
+		when(resource.getInputStream()).thenThrow(new AssertionError("Resource should not be resolved"));
+		ResourceResolver resolver = mock(ResourceResolver.class);
+		when(resolver.resolveResource(any(HttpServletRequest.class), anyString(),
+				anyListOf(Resource.class), any(ResourceResolverChain.class))).thenReturn(resource);
+
+		ResourceHttpRequestHandler handler = new ResourceHttpRequestHandler();
+		handler.setLocations(Collections.singletonList(new ClassPathResource("test/", getClass())));
+		handler.setResourceResolvers(Collections.singletonList(resolver));
+		handler.setServletContext(new TestServletContext());
+		handler.afterPropertiesSet();
+
+		// Encoded "../"
+		testInvalidPath("%2E%2E%2Ftestsecret/secret.txt", handler);
+		testInvalidPath("%2E%2E%2F%2E%2E%2Ftestsecret/secret.txt", handler);
+		testInvalidPath("test%2F..%2F..%2Ftestsecret/secret.txt", handler);
+
+		// Double encoded "../"
+		testInvalidPath("%252E%252E%252Ftestsecret/secret.txt", handler);
+		testInvalidPath("%252E%252E%252F%252E%252E%252Ftestsecret/secret.txt", handler);
+		testInvalidPath("test%252F..%252F..%252Ftestsecret/secret.txt", handler);
+
+		// Encoded "//" ahead of "../", still escaping after normalization
+		testInvalidPath("%2F%2F..%2F..%2F..%2Ftestsecret/secret.txt", handler);
+		testInvalidPath("%252F%252F..%252F..%252F..%252Ftestsecret/secret.txt", handler);
+	}
+
+	@Test  // CVE-2024-38819
+	public void encodedPathIsNormalizedBeforeResolving() throws Exception {
+
+		// Encoded "//" ahead of "../": StringUtils#cleanPath cancels the ".." against
+		// the empty path segment, while the file system does not. Resolvers must get
+		// the decoded and normalized path rather than the encoded one.
+		assertEquals("/testsecret/secret.txt", getResolvedPath("%2F%2F..%2Ftestsecret/secret.txt"));
+		assertEquals("testsecret/secret.txt", getResolvedPath("test%2F%2F..%2F..%2Ftestsecret/secret.txt"));
+		assertEquals("/testsecret/secret.txt", getResolvedPath("%2F%2F%2E%2E%2F%2F%2E%2E/testsecret/secret.txt"));
+		assertEquals("/testsecret/secret.txt", getResolvedPath("%252F%252F..%252Ftestsecret/secret.txt"));
+
+		// Paths without "../" are passed on as is
+		assertEquals("js/foo.js", getResolvedPath("js/foo.js"));
+		assertEquals("foo%20bar.css", getResolvedPath("foo%20bar.css"));
+	}
+
+	@Test  // CVE-2024-38819
+	public void invalidPathWithEmptySegmentAheadOfTraversal() throws Exception {
+		assertTrue(this.handler.isInvalidPath("test//../../testsecret/secret.txt"));
+		assertTrue(this.handler.isInvalidPath("/..//../testsecret/secret.txt"));
+		assertTrue(this.handler.isInvalidPath("test\\\\..\\..\\testsecret\\secret.txt"));
+		assertTrue(this.handler.isInvalidPath("..\\testsecret\\secret.txt"));
+		assertFalse(this.handler.isInvalidPath("js/foo.js"));
+	}
+
+	private String getResolvedPath(String requestPath) throws Exception {
+		final List<String> resolvedPaths = new ArrayList<>();
+		ResourceResolver resolver = new ResourceResolver() {
+			@Override
+			public Resource resolveResource(HttpServletRequest request, String path,
+					List<? extends Resource> locations, ResourceResolverChain chain) {
+				resolvedPaths.add(path);
+				return null;
+			}
+			@Override
+			public String resolveUrlPath(String resourcePath, List<? extends Resource> locations,
+					ResourceResolverChain chain) {
+				return null;
+			}
+		};
+
+		ResourceHttpRequestHandler handler = new ResourceHttpRequestHandler();
+		handler.setLocations(Collections.singletonList(new ClassPathResource("test/", getClass())));
+		handler.setResourceResolvers(Collections.singletonList(resolver));
+		handler.setServletContext(new TestServletContext());
+		handler.afterPropertiesSet();
+
+		testInvalidPath(requestPath, handler);
+		assertEquals(1, resolvedPaths.size());
+		return resolvedPaths.get(0);
 	}
 
 	@Test
@@ -401,6 +493,7 @@ public class ResourceHttpRequestHandlerTests {
 		testResolvePathWithTraversal(location, "../testsecret/secret.txt");
 		testResolvePathWithTraversal(location, "test/../../testsecret/secret.txt");
 		testResolvePathWithTraversal(location, ":/../../testsecret/secret.txt");
+		testResolvePathWithTraversal(location, "..\\testsecret\\secret.txt");
 
 		location = new UrlResource(getClass().getResource("./test/"));
 		this.handler.setLocations(Collections.singletonList(location));
@@ -415,6 +508,7 @@ public class ResourceHttpRequestHandlerTests {
 		testResolvePathWithTraversal(location, "////../.." + secretPath);
 		testResolvePathWithTraversal(location, "/%2E%2E/testsecret/secret.txt");
 		testResolvePathWithTraversal(location, "%2F%2F%2E%2E%2F%2Ftestsecret/secret.txt");
+		testResolvePathWithTraversal(location, "%2F%2F..%2Ftestsecret/secret.txt");
 		testResolvePathWithTraversal(location, "/  " + secretPath);
 	}
 
